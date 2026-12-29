@@ -7,6 +7,7 @@ Free, open-source microphone software for Windows. It cleans up your mic before 
 ## Features
 
 - AI noise cancellation
+- Echo cancellation, so your mic doesn't pick up your speakers
 - Automatic mic level
 - Noise gate, noise reduction and compressor
 - 10-band EQ with dynamic bands

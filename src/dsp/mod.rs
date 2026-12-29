@@ -2,6 +2,7 @@
 
 mod compressor;
 mod denoise;
+pub mod echo;
 pub mod eq;
 mod gate;
 mod level;

@@ -290,6 +290,8 @@ pub struct Routing {
     pub auto_gain: bool,
     /// dB. In automatic mode it's what was learned for this microphone, `None` if nothing yet.
     pub gain: Option<f32>,
+    /// Take what the default output plays out of the microphone
+    pub remove_speakers: bool,
     /// Where the finished signal goes. `None` sends it nowhere.
     pub output: Option<String>,
     /// The setup of a virtual cable was started. It becomes the output as soon as it's there.
@@ -310,6 +312,7 @@ impl Default for Routing {
             channel: 0,
             auto_gain: true,
             gain: None,
+            remove_speakers: false,
             output: None,
             take_cable: false,
             hide_spare: false,

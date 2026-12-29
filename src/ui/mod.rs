@@ -8,7 +8,7 @@ mod voice_setup;
 mod widgets;
 
 use crate::dsp::{LEAST, MOST, compressor_curve};
-use crate::engine::{Endpoint, Engine, INPUT, MONITOR, OUTPUT, Status, cable, take_cable};
+use crate::engine::{Endpoint, Engine, INPUT, MONITOR, OUTPUT, SPEAKERS, Status, cable, take_cable};
 use crate::settings::{Bands, Settings, State, asked_to_show, make_room};
 use crate::tray::{Click, Tray};
 use crate::{autostart, cable};
@@ -178,7 +178,8 @@ impl App {
 
     /// The delay from the microphone to an output. The devices' own buffers are assumed to be 10 ms.
     fn delay(&self, which: usize) -> f32 {
-        20.0 + self.engine.shared.meters.latency.get() + self.engine.shared.buffered[which - 1].get()
+        let waiting = if self.engine.shared.status.lock().unwrap().running[SPEAKERS] { 10.0 } else { 0.0 };
+        20.0 + waiting + self.engine.shared.meters.latency.get() + self.engine.shared.buffered[which - 1].get()
     }
 
     fn microphone(&mut self, ui: &mut Ui, status: &Status) {
@@ -316,7 +317,7 @@ impl App {
         ui.add_space(GAP);
     }
 
-    fn noise_cancellation(&mut self, ui: &mut Ui) {
+    fn noise_cancellation(&mut self, ui: &mut Ui, status: &Status) {
         let ai = &mut self.state.settings.ai;
         let cut = if ai.on { self.engine.shared.meters.ai_cut.get() } else { 0.0 };
         let help = "Three AI models work together: DeepFilterNet3 takes the noise out, RNNoise keeps held words whole,\n\
@@ -327,7 +328,7 @@ impl App {
         let level = self.engine.shared.meters.input.get();
         self.history.remove(0);
         self.history.push((level, level - cut));
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
         let step = rect.width() / HISTORY as f32;
         for (i, (before, after)) in self.history.iter().enumerate() {
             let x = rect.left() + (i as f32 + 0.5) * step;
@@ -337,6 +338,21 @@ impl App {
             }
         }
         ui.add_enabled_ui(ai.on, |ui| setting(ui, "Strength", &mut ai.strength, linear(0.0, 100.0, " %", 0)));
+
+        if cfg!(windows) {
+            let help = "Takes what your PC plays out of your microphone: friends, music and games. Works without the AI.\n\
+                        It listens to every device your apps play on and learns your room, which takes a few seconds of sound.\n\
+                        Adds 10 ms of delay. Leave it off with headphones.";
+            ui.horizontal(|ui| {
+                toggle(ui, &mut self.state.routing.remove_speakers, "Echo cancellation").on_hover_text(help);
+                ui.label("Echo cancellation").on_hover_text(help);
+                if let Some(problem) = &status.problems[SPEAKERS] {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("Not working").color(HELD)).on_hover_text(problem);
+                    });
+                }
+            });
+        }
     }
 
     fn noise_reduction(&mut self, ui: &mut Ui) {
@@ -447,6 +463,21 @@ impl App {
             dim(ui, format!("You hear yourself about {:.0} ms late.", self.delay(MONITOR)));
         }
     }
+}
+
+/// Whether the app in front hides all of this window, which is in pixels of the screen.
+#[cfg(windows)]
+fn is_covered(window: egui::Rect) -> bool {
+    use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
+    let mut front = RECT::default();
+    unsafe { GetWindowRect(GetForegroundWindow(), &mut front) }.is_ok()
+        && egui::Rect::from_min_max(pos2(front.left as f32, front.top as f32), pos2(front.right as f32, front.bottom as f32))
+            .contains_rect(window)
+}
+
+#[cfg(not(windows))]
+fn is_covered(_: egui::Rect) -> bool {
+    true
 }
 
 /// Opens a folder, a program or an address with the system.
@@ -608,8 +639,8 @@ impl eframe::App for App {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(LEFT);
-                        let (first, second) = (158.0, 134.0);
-                        card(ui, vec2(LEFT, first), |ui| self.noise_cancellation(ui));
+                        let (first, second) = (174.0, 134.0);
+                        card(ui, vec2(LEFT, first), |ui| self.noise_cancellation(ui, &status));
                         ui.add_space(GAP);
                         card(ui, vec2(LEFT, second), |ui| self.noise_reduction(ui));
                         ui.add_space(GAP);
@@ -646,10 +677,11 @@ impl eframe::App for App {
         } else if self.state != self.saved && self.changed.elapsed() > Duration::from_secs(1) {
             self.save();
         }
-        // Meters move at 30 frames per second, and at 5 while another app, such as a game, is in front.
+        // Meters move at 30 frames per second, and at 5 while another app, such as a game, covers the window.
         // Nothing is drawn while minimized.
-        let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
-        ui.ctx().request_repaint_after(Duration::from_millis(if focused { 33 } else { 200 }));
+        let window = ui.input(|i| i.viewport().outer_rect.filter(|_| i.viewport().focused == Some(false)));
+        let covered = window.is_some_and(|window| is_covered(window * ui.ctx().pixels_per_point()));
+        ui.ctx().request_repaint_after(Duration::from_millis(if covered { 200 } else { 33 }));
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {

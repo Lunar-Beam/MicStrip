@@ -56,6 +56,22 @@ pub fn open<F: FnMut(&[f32])>(
     Ok((stream, channels))
 }
 
+/// Whether an app plays on this device, even if it's quiet right now.
+pub fn is_playing(id: &str) -> Result<bool> {
+    unsafe {
+        CoIncrementMTAUsage()?;
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = devices.GetDevice(&HSTRING::from(id.trim_start_matches("wasapi:")))?;
+        let sessions = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?.GetSessionEnumerator()?;
+        for i in 0..sessions.GetCount()? {
+            if sessions.GetSession(i)?.GetState()? == AudioSessionStateActive {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 struct Microphone {
     client: IAudioClient2,
     capture: IAudioCaptureClient,

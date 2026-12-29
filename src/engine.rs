@@ -3,15 +3,20 @@
 //! The effects run right in the microphone's callback. Each output has its own ring buffer and
 //! resampler, so opening, closing or losing one never disturbs the other. A supervisor thread
 //! opens the devices and brings them back when they were unplugged or the default changed.
+//!
+//! To take the speakers out of the microphone, it also listens to what Windows plays.
 
-use crate::dsp::{BLOCK, Block, Chain, Meters, RATE, Value, amplitude, resample::Resampler};
+use crate::dsp::{BLOCK, Block, Chain, Meters, RATE, Value, amplitude, echo::Echo, resample::Resampler};
 use crate::settings::{Mic, Routing, Settings};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, DeviceId, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use no_denormals::no_denormals;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -26,6 +31,7 @@ const SPARE_MOST: f32 = 1920.0;
 pub const INPUT: usize = 0;
 pub const OUTPUT: usize = 1;
 pub const MONITOR: usize = 2;
+pub const SPEAKERS: usize = 3;
 
 #[derive(Default)]
 pub struct Shared {
@@ -42,6 +48,8 @@ pub struct Shared {
     volume: [Value; 2],
     /// Where the finished audio goes: output and monitor
     sinks: Mutex<[Option<Producer<f32>>; 2]>,
+    /// Only there while the speakers should be removed
+    removal: Mutex<Option<Removal>>,
     quit: AtomicBool,
 }
 
@@ -54,9 +62,9 @@ pub struct Status {
     pub outputs: Vec<Endpoint>,
     /// How many channels the open microphone has
     pub channels: usize,
-    /// Which of `INPUT`, `OUTPUT` and `MONITOR` are running
-    pub running: [bool; 3],
-    pub problems: [Option<String>; 3],
+    /// Which of `INPUT`, `OUTPUT`, `MONITOR` and `SPEAKERS` are running
+    pub running: [bool; 4],
+    pub problems: [Option<String>; 4],
 }
 
 #[derive(Clone, PartialEq)]
@@ -216,6 +224,7 @@ fn supervise(shared: &Arc<Shared>) {
     let chain = Arc::new(Mutex::new(Chain::new()));
     shared.status.lock().unwrap().ready = true;
     let mut slots: [Slot; 3] = Default::default();
+    let mut heard: Vec<(String, Slot)> = vec![];
 
     while !shared.quit.load(Relaxed) {
         let (inputs, outputs) = refresh();
@@ -234,10 +243,8 @@ fn supervise(shared: &Arc<Shared>) {
                 }
                 continue;
             }
-            if which != INPUT {
-                let old = shared.sinks.lock().unwrap()[which - 1].take();
-                drop(old); // not while the audio thread may wait for the lock
-            }
+            // Dropped after the line, not while the audio thread may wait for the lock
+            let _old = [OUTPUT, MONITOR].contains(&which).then(|| shared.sinks.lock().unwrap()[which - 1].take());
             *slot = Slot::default();
             if which == INPUT {
                 shared.meters.silence();
@@ -261,6 +268,7 @@ fn supervise(shared: &Arc<Shared>) {
             status.running[which] = slot.stream.is_some();
             status.problems[which] = problem;
         }
+        hear_speakers(shared, &routing, &outputs, &mut heard, &host);
         // Wakes at once when the routing changes. The time is how fast a lost device comes back.
         thread::park_timeout(Duration::from_secs(1));
     }
@@ -294,8 +302,8 @@ fn open_input(
     shared.settings_changed.store(true, Relaxed);
     #[cfg(windows)]
     if let Ok(id) = device.id() {
-        let (state, chain) = (shared.clone(), chain.clone());
-        let hear = move |channels, rate| listener::<f32>(channels, rate, channel, state, chain);
+        let effects = effects(shared, chain);
+        let hear = move |channels, rate| listener::<f32>(channels, rate, channel, effects);
         if let Ok((stream, channels)) = crate::raw_input::open(&id.to_string(), hear, failed.clone()) {
             shared.status.lock().unwrap().channels = channels;
             return Ok(Box::new(stream));
@@ -310,7 +318,7 @@ fn open_input(
         SampleFormat::I16 => build_input::<i16>,
         other => return Err(format!("This device uses an unsupported format ({other}).")),
     };
-    let stream = build(device, config, channel, shared.clone(), chain.clone(), failed).map_err(explain)?;
+    let stream = build(device, config, channel, shared, chain, failed).map_err(explain)?;
     stream.play().map_err(explain)?;
     shared.status.lock().unwrap().channels = config.channels as usize;
     Ok(Box::new(stream))
@@ -320,24 +328,23 @@ fn build_input<T: SizedSample>(
     device: &Device,
     config: StreamConfig,
     channel: usize,
-    shared: Arc<Shared>,
-    chain: Arc<Mutex<Chain>>,
+    shared: &Arc<Shared>,
+    chain: &Arc<Mutex<Chain>>,
     failed: &Arc<AtomicBool>,
 ) -> Result<Stream, cpal::Error>
 where
     f32: FromSample<T>,
 {
-    let mut hear = listener(config.channels as usize, config.sample_rate as f64, channel, shared, chain);
+    let mut hear = listener(config.channels as usize, config.sample_rate as f64, channel, effects(shared, chain));
     device.build_input_stream(config, move |data: &[T], _: &cpal::InputCallbackInfo| hear(data), on_error(failed), None)
 }
 
-/// Takes what a microphone sends, and runs the effects on it.
+/// Cuts what a device sends into blocks. Channel 0 is the mix of all.
 fn listener<T: SizedSample>(
     channels: usize,
     rate: f64,
     channel: usize,
-    shared: Arc<Shared>,
-    chain: Arc<Mutex<Chain>>,
+    mut take: impl FnMut(&mut Block) + Send + 'static,
 ) -> impl FnMut(&[T]) + Send + 'static
 where
     f32: FromSample<T>,
@@ -363,13 +370,18 @@ where
                     filled += 1;
                     if filled == BLOCK {
                         filled = 0;
-                        // Never contended: the last input stream is gone before the next one opens.
-                        process(&mut block, &mut chain.lock().unwrap(), &shared);
+                        take(&mut block);
                     }
                 }
             })
         }
     }
+}
+
+fn effects(shared: &Arc<Shared>, chain: &Arc<Mutex<Chain>>) -> impl FnMut(&mut Block) + Send + 'static {
+    let (shared, chain) = (shared.clone(), chain.clone());
+    // Never contended: the last input stream is gone before the next one opens.
+    move |block| process(block, &mut chain.lock().unwrap(), &shared)
 }
 
 fn process(block: &mut Block, chain: &mut Chain, shared: &Shared) {
@@ -380,6 +392,9 @@ fn process(block: &mut Block, chain: &mut Chain, shared: &Shared) {
     {
         shared.settings_changed.store(false, Relaxed);
         chain.configure(settings.0, &settings.1, &shared.meters);
+    }
+    if let Some(speakers) = shared.removal.lock().unwrap().as_mut() {
+        speakers.remove(block); // first, because the automatic level would change what it learned
     }
     chain.process(block, &shared.meters);
     let load = start.elapsed().as_secs_f32() * RATE / BLOCK as f32;
@@ -480,6 +495,172 @@ fn open_output(device: &Device, which: usize, shared: &Arc<Shared>, failed: &Arc
     Ok(Box::new(stream))
 }
 
+/// What a speaker plays, at the pace of the microphone. Its delay has to be steady, or what was learned
+/// about the room is wrong. So unlike `Playout`, it follows the other clock very slowly.
+struct Follower {
+    buffer: Consumer<f32>,
+    /// When the last block came in, in ns
+    came: Arc<AtomicU64>,
+    resampler: Resampler,
+    /// How many blocks were read since it started, 0 if it didn't
+    reads: u32,
+    /// What stays in the buffer after each read, on average. It counts what is played but not here yet.
+    spare: f32,
+    /// What it was in the first seconds
+    target: f32,
+}
+
+impl Follower {
+    /// What has to be there to start with, on top of one block
+    const SPARE: usize = 240;
+    const LISTEN: u32 = 200;
+
+    fn new(buffer: Consumer<f32>, came: Arc<AtomicU64>) -> Self {
+        Self { buffer, came, resampler: Resampler::new(1.0), reads: 0, spare: 0.0, target: 0.0 }
+    }
+
+    /// `now` is on the same clock as `came`. Gives silence while there is too little, and starts again after that.
+    fn read(&mut self, now: u64) -> Block {
+        let came = self.came.load(Acquire);
+        let ready = self.buffer.slots();
+        if ready > 6 * BLOCK {
+            // The microphone stalled. All of this is too old.
+            (0..ready).for_each(|_| _ = self.buffer.pop());
+            self.reads = 0;
+        }
+        if self.reads == 0 && self.buffer.slots() < BLOCK + Self::SPARE {
+            return [0.0; BLOCK];
+        }
+        self.reads = self.reads.saturating_add(1);
+        // Sound comes in blocks, so the count alone is too coarse. If one came in just now, both don't fit together.
+        if came == self.came.load(Acquire) {
+            let coming = now.saturating_sub(came) as f32 * 1e-9 * RATE;
+            self.spare += (ready as f32 + coming.min(BLOCK as f32 * 2.0) - self.spare) / self.reads.min(1000) as f32;
+        }
+        if self.reads <= Self::LISTEN {
+            self.target = self.spare;
+        }
+        let speed = 1.0 + ((self.spare - self.target) * 1e-6).clamp(-0.0005, 0.0005) as f64;
+        let mut block = [0.0; BLOCK];
+        for x in &mut block {
+            let Some(sample) = self.resampler.next(speed, || self.buffer.pop().ok()) else {
+                self.reads = 0;
+                break;
+            };
+            *x = sample;
+        }
+        block
+    }
+}
+
+struct Speakers {
+    id: String,
+    start: Instant,
+    sound: [Follower; 2],
+    echo: Echo,
+}
+
+struct Removal {
+    /// The microphone waits for one block, so what the speakers played is always here first.
+    waiting: Block,
+    speakers: Vec<Speakers>,
+}
+
+impl Removal {
+    fn remove(&mut self, block: &mut Block) {
+        std::mem::swap(block, &mut self.waiting);
+        for Speakers { start, sound: [left, right], echo, .. } in &mut self.speakers {
+            let now = start.elapsed().as_nanos() as u64;
+            echo.remove(block, &[left.read(now), right.read(now)]);
+        }
+    }
+}
+
+/// Listens to every device that an app plays on. Meetings and games often don't use the default one.
+fn hear_speakers(shared: &Arc<Shared>, routing: &Routing, outputs: &[Endpoint], heard: &mut Vec<(String, Slot)>, host: &cpal::Host) {
+    let forget = |id: Option<&str>| {
+        let mut removal = shared.removal.lock().unwrap();
+        let speakers = removal.as_mut().map(|r| &mut r.speakers);
+        let old: Vec<_> = speakers.map(|s| s.extract_if(.., |s| id.is_none_or(|id| s.id == id)).collect()).unwrap_or_default();
+        drop(removal);
+        drop(old); // not while the audio thread may wait for the lock
+    };
+    let mut problem = None;
+    if routing.remove_speakers {
+        shared.removal.lock().unwrap().get_or_insert_with(|| Removal { waiting: [0.0; BLOCK], speakers: vec![] });
+        // No microphone hears a virtual cable, and it may carry the voice itself.
+        let is_own = |e: &Endpoint| e.is_virtual_cable() || Some(&e.id) == routing.output.as_ref();
+        heard.retain(|(id, slot)| {
+            let keep = !slot.failed.load(Relaxed) && outputs.iter().any(|e| e.id == *id && !is_own(e));
+            if !keep {
+                forget(Some(id));
+            }
+            keep
+        });
+        for e in outputs.iter().filter(|e| !is_own(e)) {
+            if heard.iter().any(|(id, _)| *id == e.id) || !is_playing(&e.id) {
+                continue;
+            }
+            let Some(device) = e.id.parse::<DeviceId>().ok().and_then(|id| host.device_by_id(&id)) else { continue };
+            let mut slot = Slot::default();
+            match open_speakers(&device, e.id.clone(), shared, &slot.failed) {
+                Ok(stream) => {
+                    slot.stream = Some(stream);
+                    heard.push((e.id.clone(), slot));
+                }
+                Err(why) => problem = Some(format!("{}: {why}", e.name)),
+            }
+        }
+    } else {
+        forget(None);
+        let old = shared.removal.lock().unwrap().take();
+        drop(old);
+        heard.clear();
+    }
+    let mut status = shared.status.lock().unwrap();
+    status.running[SPEAKERS] = routing.remove_speakers;
+    status.problems[SPEAKERS] = problem;
+}
+
+#[cfg(windows)]
+fn is_playing(id: &str) -> bool {
+    crate::raw_input::is_playing(id).unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn is_playing(_: &str) -> bool {
+    false
+}
+
+/// Listens to everything that Windows plays on a device.
+fn open_speakers(device: &Device, id: String, shared: &Arc<Shared>, failed: &Arc<AtomicBool>) -> Result<Box<dyn Any>, String> {
+    let config = device.default_output_config().map_err(explain)?.config();
+    let (channels, rate) = (config.channels as usize, config.sample_rate as f64);
+    let start = Instant::now();
+    let mut sound = vec![];
+    let mut hear = [1, 2].map(|channel| {
+        let (mut producer, consumer) = RingBuffer::new(BLOCK * 20);
+        let came = Arc::new(AtomicU64::new(0));
+        sound.push(Follower::new(consumer, came.clone()));
+        let store = move |block: &mut Block| {
+            block.iter().for_each(|x| _ = producer.push(*x));
+            came.store(start.elapsed().as_nanos() as u64, Release);
+        };
+        listener::<f32>(channels, rate, channel, store)
+    });
+    // Without any sound, Windows would send nothing, and later the delay would be another one.
+    let silence = move |data: &mut [f32], _: &cpal::OutputCallbackInfo| data.fill(0.0);
+    let silence = device.build_output_stream(config, silence, on_error(failed), None).map_err(explain)?;
+    let heard = move |data: &[f32], _: &cpal::InputCallbackInfo| hear.iter_mut().for_each(|hear| hear(data));
+    let heard = device.build_input_stream(config, heard, on_error(failed), None).map_err(explain)?;
+    silence.play().and_then(|()| heard.play()).map_err(explain)?;
+    let speakers = Speakers { id, start, sound: sound.try_into().ok().unwrap(), echo: Echo::new() };
+    if let Some(removal) = shared.removal.lock().unwrap().as_mut() {
+        removal.speakers.push(speakers);
+    }
+    Ok(Box::new((silence, heard)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,6 +713,47 @@ mod tests {
                 let (gaps, most) = play_long(rate, frames, ppm, 6.0);
                 println!("{rate} Hz, {frames} frames, {ppm} ppm: {gaps} dropouts, at most {most:.1} ms spare");
                 assert!(gaps == 0 && most < 25.0, "{rate} Hz, {frames} frames, {ppm} ppm: {gaps} dropouts, {most} ms");
+            }
+        }
+    }
+
+    /// The speakers and the microphone run for five minutes on clocks that are off by `ppm`. Gives by how
+    /// many samples the delay changes in ten seconds, at most, and how often there was nothing to read.
+    fn follow_long(ppm: f64, phase: f64, jitter: f64) -> (f32, u32) {
+        let (mut producer, consumer) = RingBuffer::new(BLOCK * 20);
+        let came = Arc::new(AtomicU64::new(0));
+        let mut follower = Follower::new(consumer, came.clone());
+        let mut random = crate::dsp::tests::noise(1.0 / 1.732);
+        let mut late = || (random().abs() as f64) * jitter / 1000.0;
+        let period = 0.01 * (1.0 + ppm / 1e6);
+        let (mut written, mut next_write) = (0, 0.0);
+        let (mut delays, mut gaps) = (vec![], 0);
+        for read in 0..30_000 {
+            let now = read as f64 * 0.01 + phase / 1000.0 + late();
+            while next_write <= now {
+                (0..BLOCK).for_each(|_| _ = producer.push(1.0));
+                written += BLOCK;
+                came.store((next_write * 1e9) as u64, Relaxed);
+                next_write = (written / BLOCK) as f64 * period + late();
+            }
+            if follower.read((now * 1e9) as u64)[BLOCK - 1] > 0.0 {
+                let taken = (written - follower.buffer.slots()) as f64;
+                delays.push(((read * BLOCK) as f64 - taken * (1.0 + ppm / 1e6)) as f32);
+            } else if read > 10 {
+                gaps += 1;
+            }
+        }
+        let steady = delays[6000..].windows(1000).map(|w| (w[0] - w[999]).abs()).fold(0.0, f32::max);
+        (steady, gaps)
+    }
+
+    #[test]
+    fn the_sound_of_the_speakers_keeps_its_delay() {
+        for ppm in [0.0, 30.0, -100.0] {
+            for (phase, jitter) in [(5.0, 0.5), (5.0, 3.0), (1.0, 0.5), (0.2, 1.0)] {
+                let (moved, gaps) = follow_long(ppm, phase, jitter);
+                println!("{ppm} ppm, phase {phase} ms, jitter {jitter} ms: moves {moved:.1} samples in 10 s, {gaps} gaps");
+                assert!(moved < 6.0 && gaps == 0, "{ppm} ppm, phase {phase} ms, jitter {jitter} ms: {moved} samples, {gaps} gaps");
             }
         }
     }
