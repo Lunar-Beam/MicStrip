@@ -1,5 +1,8 @@
 # MicStrip
 
+[![Downloads](https://img.shields.io/github/downloads/christian45410/MicStrip/total)](https://github.com/christian45410/MicStrip/releases)
+[![Latest release](https://img.shields.io/github/v/release/christian45410/MicStrip)](https://github.com/christian45410/MicStrip/releases/latest)
+
 Free, open-source microphone software for Windows. It cleans up your mic before it reaches Discord, OBS or your game.
 
 ![MicStrip](docs/screenshot.png)
