@@ -350,10 +350,11 @@ pub fn folder() -> PathBuf {
         .unwrap_or_else(|| "MicStrip".into())
 }
 
+static LOCK: OnceLock<fs::File> = OnceLock::new();
+
 /// Whether another copy of the app is running. It would play the microphone a second time and
 /// overwrite the settings. That copy is asked to show itself, unless this one is `hidden` as well.
 pub fn is_second_copy(hidden: bool) -> bool {
-    static LOCK: OnceLock<fs::File> = OnceLock::new();
     match lock(&folder()) {
         Ok(file) => {
             let _ = LOCK.set(file); // held until the app ends, however it ends
@@ -368,6 +369,11 @@ pub fn is_second_copy(hidden: bool) -> bool {
         // Without a folder to write to, the app still works.
         Err(fs::TryLockError::Error(_)) => false,
     }
+}
+
+/// Lets another copy start, for when this one ends.
+pub fn make_room() {
+    let _ = LOCK.get().map(fs::File::unlock);
 }
 
 fn lock(folder: &Path) -> Result<fs::File, fs::TryLockError> {

@@ -3,12 +3,13 @@
 mod eq_graph;
 mod presets;
 pub mod theme;
+mod updates;
 mod voice_setup;
 mod widgets;
 
 use crate::dsp::{LEAST, MOST, compressor_curve};
 use crate::engine::{Endpoint, Engine, INPUT, MONITOR, OUTPUT, Status, cable, take_cable};
-use crate::settings::{Bands, Settings, State, asked_to_show};
+use crate::settings::{Bands, Settings, State, asked_to_show, make_room};
 use crate::tray::{Click, Tray};
 use crate::{autostart, cable};
 use eframe::egui::{
@@ -16,9 +17,12 @@ use eframe::egui::{
     Ui, ViewportCommand, pos2, remap, style::StyleModifier, vec2,
 };
 use presets::Presets;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use theme::*;
+use updates::Updates;
 use voice_setup::{Choice, VoiceSetup};
 use widgets::*;
 
@@ -37,6 +41,9 @@ pub struct App {
     /// The window is hidden, only the tray icon is there
     hidden: bool,
     quitting: bool,
+    updates: Updates,
+    /// The download of the cable's setup
+    fetching: Option<JoinHandle<std::io::Result<PathBuf>>>,
     /// How starting the cable's setup went, if it was started since MicStrip runs
     setup: Option<Result<(), String>>,
     voice_setup: Option<VoiceSetup>,
@@ -69,6 +76,8 @@ impl App {
             tray,
             hidden,
             quitting: false,
+            updates: Updates::default(),
+            fetching: None,
             setup: None,
             voice_setup: None,
             presets: Presets::new(),
@@ -108,7 +117,7 @@ impl App {
             ui.add_space(8.0);
             self.health(ui, status);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                app_settings(ui, &mut self.state, self.tray.is_some(), &mut self.save_problem);
+                app_settings(ui, &mut self.state, self.tray.is_some(), &mut self.updates, &mut self.save_problem);
                 ui.add_space(8.0);
                 self.presets.show(ui, "preset", &mut self.state.preset, &mut self.state.settings);
                 dim(ui, "Preset");
@@ -245,6 +254,17 @@ impl App {
     /// Without a virtual cable, no other app can use the result. Says what to do about it.
     fn cable_notice(&mut self, ui: &mut Ui, status: &Status) {
         let routing = &mut self.state.routing;
+        if let Some(download) = self.fetching.take_if(|download| download.is_finished()) {
+            let opened = download.join().unwrap_or_else(|_| Err(std::io::Error::other("It stopped unexpectedly."))).and_then(open);
+            if opened.is_ok() {
+                // Windows may make the cable its default for everything. Stay with today's devices.
+                let default = |list: &[Endpoint]| list.iter().find(|e| e.default).map(|e| e.id.clone());
+                routing.input = routing.input.take().or_else(|| default(&status.inputs));
+                routing.monitor = routing.monitor.take().or_else(|| default(&status.outputs));
+                routing.take_cable = true;
+            }
+            self.setup = Some(opened.map_err(|e| format!("VB-CABLE can't be set up: {e}")));
+        }
         let cable = cable(&status.outputs);
         let swallowed = routing.output.is_some() && status.outputs.iter().any(Endpoint::swallows_sound);
         let started = matches!(self.setup, Some(Ok(())));
@@ -259,6 +279,10 @@ impl App {
                     if ui.button("Open sound settings").clicked() {
                         let _ = open("ms-settings:sound");
                     }
+                    return;
+                }
+                if self.fetching.is_some() {
+                    ui.label("Downloading VB-CABLE from VB-Audio…");
                     return;
                 }
                 match (&self.setup, cable) {
@@ -280,18 +304,10 @@ impl App {
                     return;
                 }
                 let help =
-                    "Opens VB-Audio's setup, which is included. Windows asks for permission.\nThe computer has to restart afterwards.\nWindows then lists one more speaker and one more microphone.";
+                    "Downloads VB-Audio's setup and opens it. Windows asks for permission.\nThe computer has to restart afterwards.\nWindows then lists one more speaker and one more microphone.";
                 let name = if started { "Open it again" } else { "Set up VB-CABLE" };
                 if cfg!(windows) && ui.add(Button::new(name).fill(ACCENT)).on_hover_text(help).clicked() {
-                    let opened = cable::unpack().and_then(open);
-                    if opened.is_ok() {
-                        // Windows may make the cable its default for everything. Stay with today's devices.
-                        let default = |list: &[Endpoint]| list.iter().find(|e| e.default).map(|e| e.id.clone());
-                        routing.input = routing.input.take().or_else(|| default(&status.inputs));
-                        routing.monitor = routing.monitor.take().or_else(|| default(&status.outputs));
-                        routing.take_cable = true;
-                    }
-                    self.setup = Some(opened.map_err(|e| format!("The setup can't be opened: {e}")));
+                    self.fetching = Some(thread::spawn(cable::fetch));
                 }
                 ui.hyperlink_to("Donationware by VB-Audio: www.vb-cable.com", "https://www.vb-cable.com")
                     .on_hover_text("VB-CABLE is free to use and not open source. All participations are welcome.");
@@ -473,7 +489,7 @@ fn devices(ui: &mut Ui, name: &str, choice: &mut Option<String>, list: &[Endpoin
 }
 
 /// The settings of the app itself. `tray` is whether there is a tray icon.
-fn app_settings(ui: &mut Ui, state: &mut State, tray: bool, problem: &mut Option<String>) {
+fn app_settings(ui: &mut Ui, state: &mut State, tray: bool, updates: &mut Updates, problem: &mut Option<String>) {
     fn line(ui: &mut Ui, enabled: bool, on: &mut bool, name: &str, help: &str) -> bool {
         let line = ui.add_enabled_ui(enabled, |ui| {
             ui.horizontal(|ui| {
@@ -502,9 +518,9 @@ fn app_settings(ui: &mut Ui, state: &mut State, tray: bool, problem: &mut Option
         ui.add_space(2.0);
         // Menus stretch text to both edges.
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            let help = "In the tray, MicStrip keeps processing your microphone. \
-                        Click its icon next to the clock to open it, right-click it to quit.";
-            dim(ui, help);
+            if cfg!(windows) {
+                updates.show(ui);
+            }
         });
     });
 }
@@ -521,6 +537,11 @@ impl eframe::App for App {
                     ctx.request_repaint();
                 }
             }
+        }
+        if !self.quitting && self.updates.poll() {
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ctx.request_repaint();
         }
         let (closing, minimized) = ctx.input(|i| (i.viewport().close_requested(), i.viewport().minimized == Some(true)));
         if self.tray.is_some() && !self.quitting {
@@ -633,6 +654,10 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.save();
+        if matches!(self.updates, Updates::Installed) {
+            make_room();
+            let _ = std::env::current_exe().and_then(|program| std::process::Command::new(program).spawn());
+        }
     }
 }
 
@@ -683,7 +708,10 @@ mod tests {
     #[cfg(windows)]
     fn the_app_settings_reach_windows_and_the_file() {
         const PLACE: &str = "Software\\MicStrip test"; // see autostart.rs
-        let mut h = Harness::new_ui_state(|ui, (state, problem)| app_settings(ui, state, true, problem), (State::default(), None));
+        let mut h = Harness::new_ui_state(
+            |ui, (state, problem)| app_settings(ui, state, true, &mut Updates::default(), problem),
+            (State::default(), None),
+        );
         h.run();
         let click = |h: &mut Harness<'_, (State, Option<String>)>, name| {
             h.get_by_role_and_label(egui::Role::Switch, name).click();

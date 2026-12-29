@@ -1,31 +1,38 @@
 //! VB-CABLE, the virtual cable that brings the voice to other apps. Only signed drivers can add a
-//! microphone to Windows. This one is by VB-Audio, who let apps bring the unmodified package along:
+//! microphone to Windows. This one is by VB-Audio, and comes from their website:
 //! https://vb-audio.com/Services/licensing.htm
 
+use crate::download;
 use std::{io, path::PathBuf};
 
-/// Unpacks VB-Audio's setup and gives the path of the program to start.
-#[cfg(windows)]
-pub fn unpack() -> io::Result<PathBuf> {
-    use std::{env, fs, os::windows::process::CommandExt, process::Command, time::UNIX_EPOCH};
-    const PACKAGE: &[u8] = include_bytes!("../assets/VBCABLE_Driver_Pack46.zip");
-    const NO_WINDOW: u32 = 0x0800_0000;
+/// The page that links to the newest package
+const PAGE: &str = "https://vb-audio.com/Cable/";
 
-    // Always a new folder: the setup runs as administrator, so nothing else may be waiting in it.
-    let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
-    let folder = env::temp_dir().join(format!("micstrip-vb-cable-{now}"));
-    fs::create_dir(&folder)?;
-    fs::write(folder.join("package.zip"), PACKAGE)?;
-    // Windows' own tar can read zip files. Another one in the search path may not.
-    let tar = PathBuf::from(env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32\\tar.exe");
-    let unpacked = Command::new(tar).args(["-xf", "package.zip"]).current_dir(&folder).creation_flags(NO_WINDOW).status()?;
-    let setup = folder.join("VBCABLE_Setup_x64.exe");
-    if unpacked.success() && setup.exists() { Ok(setup) } else { Err(io::Error::other("it can't be unpacked")) }
+/// Downloads VB-Audio's newest setup and gives the path of the program to start. That one runs as
+/// administrator, so it has to have VB-Audio's signature.
+pub fn fetch() -> io::Result<PathBuf> {
+    let page = download::get(PAGE)?;
+    let pack = newest(&String::from_utf8_lossy(&page)).ok_or_else(|| io::Error::other("It isn't on VB-Audio's website."))?;
+    let address = format!("https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack{pack}.zip");
+    let setup = download::unzip(&download::get(&address)?)?.join("VBCABLE_Setup_x64.exe");
+    if signer(&setup)?.starts_with("CN=BUREL VINCENT") { Ok(setup) } else { Err(io::Error::other("It isn't signed by VB-Audio.")) }
 }
 
-#[cfg(not(windows))]
-pub fn unpack() -> io::Result<PathBuf> {
-    Err(io::ErrorKind::Unsupported.into())
+/// The highest number of the packages that a page links to. It may link to old ones as well.
+fn newest(page: &str) -> Option<u32> {
+    page.split("/VBCABLE_Driver_Pack").skip(1).filter_map(|rest| rest.split(".zip").next()?.parse().ok()).max()
+}
+
+/// Who signed a program, or nothing if Windows doesn't accept the signature.
+fn signer(program: &std::path::Path) -> io::Result<String> {
+    const CHECK: &str =
+        "$s = Get-AuthenticodeSignature -LiteralPath $env:PROGRAM; if ($s.Status -eq 'Valid') { $s.SignerCertificate.Subject }";
+    let answer = download::tool("WindowsPowerShell\\v1.0\\powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", CHECK])
+        .env("PROGRAM", program)
+        .env_remove("PSModulePath") // from another version of PowerShell, it would break this one
+        .output()?;
+    Ok(String::from_utf8_lossy(&answer.stdout).trim().to_owned())
 }
 
 /// Turns a sound device off, like "Don't allow" in the sound settings of Windows. That needs no
@@ -75,8 +82,6 @@ mod policy {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use std::process::Command;
-
     /// Asks Windows for real, but about a device that doesn't exist.
     #[test]
     fn windows_understands_turning_a_device_off() {
@@ -85,18 +90,27 @@ mod tests {
         assert_eq!(answer.unwrap_err().raw_os_error(), Some(NOT_FOUND));
     }
 
-    /// Windows itself checks the signatures, as it does before it installs a driver.
     #[test]
-    fn the_package_unpacks_and_is_signed() {
-        let setup = super::unpack().unwrap();
-        let folder = setup.parent().unwrap();
-        for (file, signer) in [("VBCABLE_Setup_x64.exe", "BUREL VINCENT"), ("vbaudio_cable64_win10.cat", "Microsoft Windows Hardware")] {
-            let check =
-                format!("$s = Get-AuthenticodeSignature '{}'; $s.Status; $s.SignerCertificate.Subject", folder.join(file).display());
-            let answer = Command::new("powershell").args(["-NoProfile", "-Command", &check]).output().unwrap();
-            let answer = String::from_utf8_lossy(&answer.stdout);
-            assert!(answer.starts_with("Valid") && answer.contains(signer), "{file}: {answer}");
-        }
-        std::fs::remove_dir_all(folder).unwrap();
+    fn the_newest_package_is_found() {
+        let page = r#"<a href="https://x/VBCABLE_Driver_Pack43.zip">old</a> <a href="https://x/VBCABLE_Driver_Pack112.zip">
+            <a href="https://x/VBCABLE_Driver_Pack46.zip"> <a href="https://x/VBCable_MACDriver_Pack900.zip"> /VBCABLE_Driver_Packs"#;
+        assert_eq!(super::newest(page), Some(112));
+        assert_eq!(super::newest("moved"), None);
+    }
+
+    #[test]
+    fn only_a_valid_signature_counts() {
+        let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        assert!(super::signer(&windows.join("explorer.exe")).unwrap().contains("O=Microsoft Corporation"));
+        assert_eq!(super::signer(&std::env::current_exe().unwrap()).unwrap(), "");
+    }
+
+    /// Asks VB-Audio, but doesn't start the setup: `cargo test online -- --ignored`
+    #[test]
+    #[ignore]
+    fn online_the_setup_can_be_fetched() {
+        let setup = super::fetch().unwrap();
+        println!("{}", setup.display());
+        std::fs::remove_dir_all(setup.parent().unwrap()).unwrap();
     }
 }

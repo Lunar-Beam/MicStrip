@@ -15,8 +15,9 @@ Free, open-source microphone software for Windows. It cleans up your mic before 
 - Mic monitoring
 - Presets
 - Starts with Windows and runs in the tray
+- Updates from the settings
 
-Everything runs on your PC and uses about 3% of one CPU core. No account, no telemetry.
+Everything runs on your PC and uses about 3% of one CPU core. No account, no telemetry. It only goes online when you set up VB-CABLE or check for updates.
 
 ## Setup
 
@@ -46,8 +47,8 @@ Presets are JSON files in `%APPDATA%\MicStrip`. To share one, send the file.
 - [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) by Hendrik Schröter, through [deep-filter-rt](https://github.com/chpio/voice-filter) (MIT/Apache 2.0)
 - [RNNoise](https://github.com/xiph/rnnoise) by Xiph.Org and Mozilla, through [nnnoiseless](https://github.com/jneem/nnnoiseless) ([BSD](docs/nnnoiseless-license.txt))
 - [Earshot](https://github.com/pykeio/earshot) by pyke.io (MIT/Apache 2.0)
-- [VB-CABLE](https://www.vb-cable.com) by VB-Audio. Donationware, included unmodified. It is not open source, and companies need a [license](https://vb-audio.com/Services/licensing.htm) to distribute it.
+- [VB-CABLE](https://www.vb-cable.com) by VB-Audio. Donationware, not open source. MicStrip downloads it from VB-Audio's website.
 
 ## License
 
-[MIT](LICENSE), except VB-CABLE. Not affiliated with SteelSeries or VB-Audio.
+[MIT](LICENSE). Not affiliated with SteelSeries or VB-Audio.

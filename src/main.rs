@@ -2,6 +2,7 @@
 
 mod autostart;
 mod cable;
+mod download;
 mod dsp;
 mod engine;
 #[cfg(windows)]
@@ -9,6 +10,7 @@ mod raw_input;
 mod settings;
 mod tray;
 mod ui;
+mod update;
 
 use eframe::egui::ViewportBuilder;
 
@@ -17,6 +19,7 @@ fn main() -> eframe::Result {
     if settings::is_second_copy(hidden) {
         return Ok(());
     }
+    update::clean_up();
     let viewport = ViewportBuilder::default()
         .with_title("MicStrip")
         .with_icon(ui::theme::icon())
